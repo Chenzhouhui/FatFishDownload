@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="stylesheet" href="popup.css" />
+  <title>视频解析下载器</title>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="logo">🐟</div>
+      <div class="titles">
+        <h1>大肥鱼 · 视频解析</h1>
+        <p id="pageInfo">粘贴抖音 / B站 / 视频直链</p>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="paste-card">
+      <div class="paste-row">
+        <input id="linkInput" type="text" spellcheck="false" placeholder="粘贴抖音、B站或 m3u8 / mp4 链接…" />
+        <button id="btnParse" class="btn primary" data-action="parse">解析</button>
+      </div>
+      <div class="quick-row">
+        <button class="chip" data-action="use-current">当前页面链接</button>
+        <button class="chip" data-action="use-clipboard">读剪贴板</button>
+      </div>
+      <div class="pref-bar">
+        <span class="pref-label">默认清晰度</span>
+        <select id="resPref" class="pref-select" data-action="pref" title="解析后默认选中该档，并用于「一键下载」"></select>
+        <span id="prefNote" class="pref-note"></span>
+      </div>
+    </section>
+
+    <div id="status" class="status hidden"></div>
+    <section id="result"></section>
+
+    <section class="jobs-wrap">
+      <div class="section-title">
+        <span>下载任务</span>
+        <span class="title-right">
+          <span id="jobCount" class="count"></span>
+          <button class="link-btn" data-action="jobs-clear">清空已完成</button>
+        </span>
+      </div>
+      <div id="jobList"></div>
+      <div id="jobEmpty" class="job-empty">暂无任务</div>
+    </section>
+  </main>
+
+  <footer>
+    <p class="foot-note">文件保存到浏览器的默认下载目录</p>
+  </footer>
+
+  <div id="toast" class="toast"></div>
+  <script src="linkparse.js"></script>
+  <script src="pref.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

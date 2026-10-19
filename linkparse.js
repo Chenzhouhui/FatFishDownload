@@ -1,0 +1,348 @@
+/* 大肥鱼 · 视频解析下载器 —— 链接识别与平台数据解析（纯函数，可在页面/Node/测试里直接用）
+ * 支持：抖音（视频/图文/短链）、B 站（BV/av/短链）、HLS(m3u8)、DASH(mpd)、直链(mp4 等)
+ */
+(function (root, factory) {
+  const api = factory();
+  root.LinkParse = api;
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+})(typeof self !== 'undefined' ? self : this, function () {
+  'use strict';
+
+  /* ---------------- B 站清晰度 ---------------- */
+
+  const BILI_QN = {
+    6: '240P',
+    16: '360P',
+    32: '480P',
+    64: '720P',
+    74: '720P60',
+    80: '1080P',
+    112: '1080P+',
+    116: '1080P60',
+    120: '4K',
+    125: 'HDR',
+    126: '杜比视界',
+    127: '8K'
+  };
+
+  function biliQualityName(qn) {
+    return BILI_QN[Number(qn)] || (qn ? String(qn) + 'P' : '');
+  }
+
+  /* ---------------- 链接识别 ---------------- */
+
+  const DIRECT_EXT = /\.(mp4|m4v|mov|webm|flv|mkv|ts|m4a|mp3|aac|ogv)(\?|#|$)/i;
+
+  function trimSlashes(s) {
+    return String(s || '').replace(/^\/+|\/+$/g, '');
+  }
+
+  function normalizeBv(s) {
+    const v = String(s || '');
+    if (/^bv/i.test(v)) return 'BV' + v.slice(2);
+    return v;
+  }
+
+  function pageOf(u) {
+    const p = Number(u.searchParams.get('p'));
+    return Number.isFinite(p) && p > 0 ? p : 1;
+  }
+
+  function detectLink(raw) {
+    let input = String(raw || '').trim();
+    if (!input) return { kind: 'unknown' };
+
+    // 只输入了 BV 号 / av 号
+    if (/^BV[0-9A-Za-z]{10}$/i.test(input)) input = 'https://www.bilibili.com/video/' + normalizeBv(input);
+    else if (/^av\d+$/i.test(input)) input = 'https://www.bilibili.com/video/' + input.toLowerCase();
+    else if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(input)) input = 'https://' + input;
+
+    let u;
+    try {
+      u = new URL(input);
+    } catch (_) {
+      return { kind: 'unknown', input: String(raw || '') };
+    }
+    const host = u.hostname.toLowerCase();
+    const path = u.pathname;
+
+    if (host === 'v.douyin.com') {
+      return { kind: 'douyin-short', code: trimSlashes(path), url: u.href };
+    }
+    if (/(^|\.)douyin\.com$/.test(host)) {
+      const m = path.match(/\/(?:video|note|slides)\/(\d{6,})/);
+      if (m) return { kind: 'douyin', id: m[1], url: u.href };
+      return { kind: 'unknown', url: u.href };
+    }
+    if (/(^|\.)iesdouyin\.com$/.test(host)) {
+      const m = path.match(/\/(?:share\/(?:video|slides)|video)\/(\d{6,})/);
+      if (m) return { kind: 'douyin', id: m[1], url: u.href };
+      return { kind: 'unknown', url: u.href };
+    }
+
+    if (host === 'b23.tv') {
+      return { kind: 'bilibili-short', code: trimSlashes(path), url: u.href };
+    }
+    if (/(^|\.)bilibili\.com$/.test(host)) {
+      const bv = path.match(/\/video\/(BV[0-9A-Za-z]{10})/i);
+      if (bv) return { kind: 'bilibili', bvid: normalizeBv(bv[1]), page: pageOf(u), url: u.href };
+      const av = path.match(/\/video\/av(\d+)/i);
+      if (av) return { kind: 'bilibili', aid: Number(av[1]), page: pageOf(u), url: u.href };
+      return { kind: 'unknown', url: u.href };
+    }
+
+    const tail = path + u.search;
+    if (/\.m3u8(\?|#|$)/i.test(tail)) return { kind: 'hls', url: u.href };
+    if (/\.mpd(\?|#|$)/i.test(tail)) return { kind: 'dash', url: u.href };
+    const dm = tail.match(DIRECT_EXT);
+    if (dm) return { kind: 'direct', url: u.href, ext: '.' + dm[1].toLowerCase() };
+
+    return { kind: 'unknown', url: u.href };
+  }
+
+  /* ---------------- 时长换算 ---------------- */
+
+  function msToSec(ms) {
+    return Math.round((Number(ms) || 0) / 1000);
+  }
+
+  /** 竖屏视频的「分辨率」按短边算：1920x1080 的竖屏视频算 1080p */
+  function qualityHeight(w, h) {
+    const W = Number(w) || 0;
+    const H = Number(h) || 0;
+    if (W > 0 && H > 0) return Math.min(W, H);
+    return Math.max(W, H);
+  }
+
+  /* ---------------- B 站：view / playurl ---------------- */
+
+  function biliParseView(json, page) {
+    if (!json || json.code !== 0 || !json.data) {
+      const msg = (json && (json.message || json.msg)) || 'B站接口返回异常';
+      throw new Error('B站：' + msg);
+    }
+    const d = json.data;
+    const p = Number(page) || 1;
+    let cid = d.cid;
+    let partTitle = '';
+    if (Array.isArray(d.pages) && d.pages.length) {
+      const idx = Math.min(Math.max(p, 1), d.pages.length) - 1;
+      cid = d.pages[idx].cid;
+      partTitle = p > 1 ? d.pages[idx].part || '' : '';
+    }
+    return {
+      bvid: d.bvid,
+      aid: d.aid,
+      cid,
+      title: (d.title || 'B站视频') + (partTitle ? ' P' + p + ' ' + partTitle : ''),
+      cover: d.pic || '',
+      duration: Math.round(Number(d.duration) || 0),
+      owner: (d.owner && d.owner.name) || '',
+      pages: Array.isArray(d.pages) ? d.pages.length : 1
+    };
+  }
+
+  function urlOf(rep) {
+    return rep && (rep.baseUrl || rep.base_url || rep.baseURL) || '';
+  }
+
+  function codecRank(codecs) {
+    const c = String(codecs || '').toLowerCase();
+    if (c.indexOf('avc') === 0 || c.indexOf('avc1') === 0) return 0;
+    if (c.indexOf('hev') === 0 || c.indexOf('hvc') === 0) return 1;
+    if (c.indexOf('av01') === 0) return 2;
+    return 3;
+  }
+
+  function biliParsePlayurl(json) {
+    if (!json || json.code !== 0 || !json.data) {
+      const msg = (json && (json.message || json.msg)) || 'B站播放地址接口返回异常';
+      throw new Error('B站：' + msg);
+    }
+    const d = json.data;
+    const quality = d.quality || 0;
+    const accept = Array.isArray(d.accept_quality) ? d.accept_quality : [];
+
+    const audioList = ((d.dash && d.dash.audio) || []).slice().sort((a, b) => (b.bandwidth || 0) - (a.bandwidth || 0));
+    const first = audioList[0];
+    const audio = first
+      ? {
+          url: urlOf(first),
+          codecs: first.codecs || '',
+          bandwidth: first.bandwidth || 0,
+          id: first.id || 0,
+          label: first.codecs && String(first.codecs).indexOf('ec-3') >= 0 ? '杜比全景声' : 'AAC'
+        }
+      : null;
+
+    const variants = [];
+    const dashVideo = (d.dash && d.dash.video) || [];
+    if (dashVideo.length) {
+      const groups = new Map();
+      for (const v of dashVideo) {
+        const url = urlOf(v);
+        if (!url) continue;
+        const height = v.height || 0;
+        const rank = codecRank(v.codecs);
+        const cur = groups.get(height);
+        if (!cur || rank < cur.rank || (rank === cur.rank && (v.bandwidth || 0) > cur.bandwidth)) {
+          groups.set(height, {
+            height,
+            width: v.width || 0,
+            codecs: v.codecs || '',
+            bandwidth: v.bandwidth || 0,
+            url,
+            rank,
+            id: v.id || 0
+          });
+        }
+      }
+      for (const v of groups.values()) {
+        variants.push({
+          height: v.height,
+          width: v.width,
+          codecs: v.codecs,
+          bandwidth: v.bandwidth,
+          url: v.url,
+          quality: biliQualityName(v.id || quality),
+          audioUrl: audio ? audio.url : '',
+          merge: !!audio
+        });
+      }
+    } else if (Array.isArray(d.durl) && d.durl.length) {
+      // 老接口/flv：整段文件，自带声音
+      for (const part of d.durl) {
+        if (!part || !part.url) continue;
+        variants.push({
+          height: 0,
+          width: 0,
+          codecs: 'flv',
+          bandwidth: 0,
+          url: part.url,
+          quality: biliQualityName(quality),
+          audioUrl: '',
+          merge: false
+        });
+        break;
+      }
+    }
+
+    variants.sort((a, b) => b.height - a.height || b.bandwidth - a.bandwidth);
+    return { quality, accept, variants, audio };
+  }
+
+  /* ---------------- 抖音：aweme_detail ---------------- */
+
+  function pickAudioUrl(meta) {
+    const list = (meta && meta.url_list) || null;
+    if (!list) return '';
+    if (Array.isArray(list)) return list[0] || '';
+    return list.main_url || list.backup_url || (Array.isArray(list.url_list) ? list.url_list[0] : '') || '';
+  }
+
+  function douyinParseDetail(json) {
+    const a = (json && (json.aweme_detail || json.aweme)) || json || {};
+    const video = a.video || {};
+    const title = String(a.desc || '').trim() || '抖音视频';
+    const cover = ((video.cover && video.cover.url_list) || (video.origin_cover && video.origin_cover.url_list) || [])[0] || '';
+
+    const audioMeta = ((video.bit_rate_audio || [])[0] || {}).audio_meta || {};
+    const audioUrl = pickAudioUrl(audioMeta);
+    const audio = audioUrl
+      ? { url: audioUrl, size: Number(audioMeta.size) || 0, bitrate: Number(audioMeta.bitrate) || 0 }
+      : null;
+
+    // 有独立声音轨（长视频 DASH）：优先选分片 MP4（能合并）；
+    // 没有独立声音轨（短视频）：整段 MP4 本身自带声音，优先选整段文件。
+    const byHeight = new Map();
+    function better(cand, cur) {
+      if (!cur) return true;
+      if (audio) {
+        if (cand.fragmented !== cur.fragmented) return cand.fragmented;
+      } else if (cand.fragmented !== cur.fragmented) {
+        return !cand.fragmented;
+      }
+      return cand.bandwidth > cur.bandwidth;
+    }
+
+    for (const br of Array.isArray(video.bit_rate) ? video.bit_rate : []) {
+      const pa = br.play_addr || {};
+      const url = (pa.url_list || [])[0];
+      if (!url) continue;
+      const w = Number(pa.width) || Number(video.width) || 0;
+      const h = Number(pa.height) || Number(video.height) || 0;
+      const fileCs = br.file_cs || pa.file_cs || '';
+      const cand = {
+        height: qualityHeight(w, h),
+        width: w,
+        rawHeight: h,
+        size: Number(pa.data_size) || 0,
+        bandwidth: Number(br.bit_rate) || 0,
+        codec: Number(br.is_bytevc1) ? 'hevc' : 'h264',
+        gear: br.gear_name || '',
+        fragmented: !fileCs,          // 没有 file_cs 的是 DASH 分片
+        url
+      };
+      const cur = byHeight.get(cand.height);
+      if (better(cand, cur)) byHeight.set(cand.height, cand);
+    }
+
+    if (!byHeight.size && video.play_addr) {
+      const pa = video.play_addr;
+      const url = (pa.url_list || [])[0];
+      if (url) {
+        const w = Number(pa.width) || 0;
+        const h = Number(pa.height) || 0;
+        byHeight.set(qualityHeight(w, h), {
+          height: qualityHeight(w, h),
+          width: w,
+          rawHeight: h,
+          size: Number(pa.data_size) || 0,
+          bandwidth: 0,
+          codec: 'h264',
+          gear: '',
+          fragmented: false,
+          url
+        });
+      }
+    }
+
+    const variants = [...byHeight.values()]
+      .sort((x, y) => y.height - x.height || y.bandwidth - x.bandwidth)
+      .map((v) => Object.assign({}, v, {
+        audioUrl: audio ? audio.url : '',
+        merge: !!(audio && v.fragmented && v.url),
+        note: audio && !v.fragmented ? '整段 MP4，不含声音' : ''
+      }));
+
+    return {
+      id: String(a.aweme_id || ''),
+      title,
+      cover,
+      owner: (a.author && (a.author.nickname || a.author.unique_id)) || '',
+      duration: msToSec(video.duration),
+      variants,
+      audio
+    };
+  }
+
+  /* ---------------- 结果汇总 ---------------- */
+
+  /** 把解析结果整理成「默认档位」用的 heights 列表 */
+  function heightsOf(result) {
+    if (!result) return [];
+    const list = Array.isArray(result.variants) ? result.variants : [];
+    return list.map((v) => Number(v.height) || 0);
+  }
+
+  return {
+    BILI_QN,
+    biliQualityName,
+    detectLink,
+    biliParseView,
+    biliParsePlayurl,
+    douyinParseDetail,
+    heightsOf,
+    codecRank
+  };
+});
