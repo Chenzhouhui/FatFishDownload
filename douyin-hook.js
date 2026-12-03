@@ -5,7 +5,26 @@
  */
 (function () {
   'use strict';
-  if (!/[?&]dfy_capture=1/.test(location.search)) return;
+  let isCaptureTab = /[?&]dfy_capture=1(?:&|$)/.test(location.search);
+  let expectedId = '';
+  try {
+    const sp = new URLSearchParams(location.search);
+    if (isCaptureTab) {
+      sessionStorage.setItem('__dfy_cap_tab__', '1');
+      const qid = sp.get('dfy_id') || '';
+      if (qid) sessionStorage.setItem('__dfy_cap_id__', qid);
+      expectedId = qid;
+    } else if (sessionStorage.getItem('__dfy_cap_tab__') === '1') {
+      isCaptureTab = true;
+      expectedId = sessionStorage.getItem('__dfy_cap_id__') || '';
+    }
+  } catch (_) {}
+
+  if (!isCaptureTab) return;
+  if (!expectedId) {
+    const pm = location.pathname.match(/\/(?:video|note|slides)\/(\d{6,})/);
+    if (pm) expectedId = pm[1];
+  }
   if (window.__DFY_HOOKED__) return;
 
   try {
@@ -19,11 +38,15 @@
     window.__DFY_HOOKED__ = true;
   }
 
-  const PATTERN = /\/aweme\/v[12]\/web\/aweme\/detail\//;
+  const PATTERN = /\/aweme\/v[12]\/web\/aweme\/detail\/|\/web\/api\/v2\/aweme\/(?:iteminfo|slidesinfo)\//;
 
-  function setCapture(json) {
-    if (!json || !json.aweme_detail) return;
-    const payload = { ok: true, at: Date.now(), data: json };
+  function setCapture(detail, rawJson) {
+    if (!detail) return;
+    const id = String(detail.aweme_id || detail.awemeId || '');
+    if (expectedId && id && id !== expectedId) return;
+    if (window.__DFY_CAP__ && expectedId && window.__DFY_CAP__.matchedId === expectedId) return;
+    const data = rawJson && rawJson.aweme_detail ? rawJson : { aweme_detail: detail };
+    const payload = { ok: true, at: Date.now(), matchedId: id, data };
     try {
       Object.defineProperty(window, '__DFY_CAP__', {
         value: payload,
@@ -38,21 +61,33 @@
 
   function capture(text) {
     if (!text || text.length < 200) return;
-    if (text.indexOf('aweme_detail') < 0) return;
+    if (text.indexOf('aweme_detail') < 0 && text.indexOf('item_list') < 0 && text.indexOf('aweme_details') < 0) return;
     let json;
     try {
       json = JSON.parse(text);
     } catch (_) {
       return;
     }
-    setCapture(json);
+    if (!json || typeof json !== 'object') return;
+    const detail =
+      json.aweme_detail ||
+      (Array.isArray(json.item_list) && json.item_list[0]) ||
+      (Array.isArray(json.aweme_details) && json.aweme_details[0]) ||
+      null;
+    if (!detail || (!detail.video && !(Array.isArray(detail.images) && detail.images.length))) return;
+    setCapture(detail, json);
   }
 
   function findAwemeDetail(node, depth) {
     if (!node || typeof node !== 'object' || depth > 6) return null;
+    const nodeId = typeof node.aweme_id === 'string'
+      ? node.aweme_id
+      : typeof node.awemeId === 'string'
+        ? node.awemeId
+        : '';
     if (
-      typeof node.aweme_id === 'string' &&
-      node.aweme_id &&
+      nodeId &&
+      (!expectedId || nodeId === expectedId) &&
       (node.video || (Array.isArray(node.images) && node.images.length))
     ) {
       return node;
@@ -88,7 +123,7 @@
     for (let i = 0; i < candidates.length; i++) {
       const found = findAwemeDetail(candidates[i], 0);
       if (found) {
-        setCapture({ aweme_detail: found });
+        setCapture(found, null);
         return;
       }
     }

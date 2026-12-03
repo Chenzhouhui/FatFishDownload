@@ -1,6 +1,6 @@
 {
   "name": "fatfish-download",
-  "version": "2.0.2",
+  "version": "2.0.3",
   "private": true,
   "description": "Chrome/Edge MV3 video parser & downloader with local fMP4 muxing",
   "scripts": {

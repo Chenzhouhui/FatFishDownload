@@ -379,20 +379,24 @@ async function resolveBilibili(info) {
 async function ensureDouyinHook() {
   if (!hookReady) {
     hookReady = (async () => {
+      const scriptDef = {
+        id: DOUYIN_HOOK_ID,
+        matches: ['https://www.douyin.com/*', 'https://www.iesdouyin.com/*'],
+        js: ['douyin-hook.js'],
+        runAt: 'document_start',
+        world: 'MAIN',
+        allFrames: false,
+        persistAcrossSessions: true
+      };
       try {
         const list = await chrome.scripting.getRegisteredContentScripts({ ids: [DOUYIN_HOOK_ID] });
-        if (list && list.length) return;
+        if (list && list.length) {
+          await chrome.scripting.updateContentScripts([scriptDef]);
+          return;
+        }
       } catch (_) {}
       try {
-        await chrome.scripting.registerContentScripts([{
-          id: DOUYIN_HOOK_ID,
-          matches: ['https://www.douyin.com/*', 'https://www.iesdouyin.com/*'],
-          js: ['douyin-hook.js'],
-          runAt: 'document_start',
-          world: 'MAIN',
-          allFrames: false,
-          persistAcrossSessions: true
-        }]);
+        await chrome.scripting.registerContentScripts([scriptDef]);
       } catch (e) {
         console.warn('[douyin hook]', e);
       }
@@ -406,7 +410,10 @@ async function readDouyinCapture(tabId) {
     const [res] = await chrome.scripting.executeScript({
       target: { tabId },
       world: 'MAIN',
-      func: () => (window.__DFY_CAP__ || null)
+      func: () => ({
+        cap: window.__DFY_CAP__ || null,
+        isCaptcha: /验证码|安全验证/.test(document.title || '')
+      })
     });
     return res && res.result ? res.result : null;
   } catch (_) {
@@ -421,16 +428,31 @@ async function readDouyinCapture(tabId) {
 async function captureDouyin(info) {
   await ensureDouyinHook();
   const segment = info.subKind === 'note' ? 'note/' : 'video/';
+  const targetUrl =
+    'https://www.douyin.com/' +
+    segment +
+    encodeURIComponent(info.id) +
+    '?dfy_capture=1&dfy_id=' +
+    encodeURIComponent(info.id);
   const tab = await chrome.tabs.create({
-    url: 'https://www.douyin.com/' + segment + encodeURIComponent(info.id) + '?dfy_capture=1',
+    url: targetUrl,
     active: false
   });
   try {
+    let captchaHits = 0;
     const deadline = Date.now() + 30000;
     while (Date.now() < deadline) {
       await sleep(700);
-      const cap = await readDouyinCapture(tab.id);
-      if (cap && cap.data) return cap;
+      const res = await readDouyinCapture(tab.id);
+      if (res && res.cap && res.cap.data) return res.cap;
+      if (res && res.isCaptcha) {
+        captchaHits += 1;
+        if (captchaHits >= 4) {
+          throw new Error('抖音触发了安全验证，请先在浏览器打开任意抖音视频完成验证后再试');
+        }
+      } else {
+        captchaHits = 0;
+      }
     }
     throw new Error('解析超时：没能从抖音页面读到视频信息（可能这条视频需要登录或已删除）');
   } finally {
@@ -465,8 +487,16 @@ async function resolveDouyin(info) {
 
 async function expandShortUrl(url) {
   try {
-    const res = await fetch(url, { redirect: 'follow', credentials: 'include' });
-    return res.url || url;
+    // 必须使用 credentials: 'omit'，避免后台裸请求把 __ac_nonce 写入浏览器 Cookie
+    // 导致后续打开抖音标签页因缺少 __ac_signature 触发验证码中间页。
+    const res = await fetch(url, { redirect: 'follow', credentials: 'omit', cache: 'no-store' });
+    const finalUrl = res.url || url;
+    if (res.body) {
+      try {
+        await res.body.cancel();
+      } catch (_) {}
+    }
+    return finalUrl;
   } catch (_) {
     return url;
   }

@@ -137,3 +137,70 @@ test('douyinParseDetail handles portrait short-edge height, backups, mp3 exclusi
   assert.equal(imgPost.variants.length, 0);
   assert.equal(imgPost.isImagePost, true);
 });
+
+test('detectLink handles full Douyin share copywriting with timestamps, @mentions, #tags and bare domain links', () => {
+  const fullShare =
+    '3.84 06/01 J@i.Ch :6pm xFu:/ 少年间不动声色的善意，食堂里班长一句叮嘱，藏着满满的温柔 # 影视剪辑 # 原创剪辑 # 好剧推荐下集更精彩 # 抖音精选App征稿中 # 抖音小助手dou上热门 @DOU+上热门 @抖音小助手 @抖音精选小助手  https://v.douyin.com/1xennANFKmw/ 复制此链接，打开Dou音搜索，直接观看视频！';
+  const parsed = LinkParse.detectLink(fullShare);
+  assert.equal(parsed.kind, 'douyin-short');
+  assert.equal(parsed.code, '1xennANFKmw');
+  assert.equal(parsed.url, 'https://v.douyin.com/1xennANFKmw/');
+
+  const bareDomain = LinkParse.detectLink('复制这段文字打开 v.douyin.com/1xennANFKmw/ 看视频');
+  assert.equal(bareDomain.kind, 'douyin-short');
+  assert.equal(bareDomain.code, '1xennANFKmw');
+  assert.equal(bareDomain.url, 'https://v.douyin.com/1xennANFKmw/');
+});
+
+test('douyinParseDetail supports camelCase videoDetail, protocol-relative URLs and item_list', () => {
+  const ssr = LinkParse.douyinParseDetail({
+    videoDetail: {
+      awemeId: '7699321317447201378',
+      desc: 'SSR 详情测试',
+      authorInfo: { nickname: '作者A' },
+      video: {
+        duration: 20000,
+        bitRateAudio: [
+          {
+            size: 50000,
+            bitrate: 128000,
+            playAddr: [{ src: '//v26-web.douyinvod.com/audio.mp4' }]
+          }
+        ],
+        bitRateList: [
+          {
+            gearName: 'normal_1080',
+            width: 1920,
+            height: 1080,
+            bitRate: 2200000,
+            dataSize: 4000000,
+            format: 'dash',
+            playAddr: [{ src: '//v26-web.douyinvod.com/v1080.mp4' }]
+          }
+        ]
+      }
+    }
+  });
+
+  assert.equal(ssr.id, '7699321317447201378');
+  assert.equal(ssr.owner, '作者A');
+  assert.equal(ssr.audio.url, 'https://v26-web.douyinvod.com/audio.mp4');
+  assert.equal(ssr.variants[0].height, 1080);
+  assert.equal(ssr.variants[0].url, 'https://v26-web.douyinvod.com/v1080.mp4');
+  assert.equal(ssr.variants[0].merge, true);
+
+  const fromItemList = LinkParse.douyinParseDetail({
+    item_list: [
+      {
+        aweme_id: '7699321317447201378',
+        desc: 'item_list 测试',
+        video: {
+          play_addr: { width: 720, height: 1280, url_list: ['//v3.douyinvod.com/v.mp4'] }
+        }
+      }
+    ]
+  });
+  assert.equal(fromItemList.id, '7699321317447201378');
+  assert.equal(fromItemList.variants[0].height, 720);
+  assert.equal(fromItemList.variants[0].url, 'https://v3.douyinvod.com/v.mp4');
+});

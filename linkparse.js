@@ -57,6 +57,13 @@
       return urlMatch[0].replace(/[,.;:!?]+$/, '');
     }
 
+    const hostMatch = text.match(
+      /(?:v\.douyin\.com|www\.douyin\.com|www\.iesdouyin\.com|b23\.tv|www\.bilibili\.com)\/[^\s"'<>【】《》，。；：！？、“”‘’（）]+/i
+    );
+    if (hostMatch) {
+      return 'https://' + hostMatch[0].replace(/[,.;:!?]+$/, '');
+    }
+
     const bvMatch = text.match(/(?:^|[^0-9A-Za-z])(BV[0-9A-Za-z]{10})(?=$|[^0-9A-Za-z])/i);
     if (bvMatch) {
       return 'https://www.bilibili.com/video/' + normalizeBv(bvMatch[1]);
@@ -310,11 +317,21 @@
 
   /* ---------------- 抖音：aweme_detail ---------------- */
 
+  function normalizeMediaUrl(u) {
+    let s = '';
+    if (typeof u === 'string') s = u.trim();
+    else if (u && typeof u === 'object') s = String(u.src || u.url || '').trim();
+    if (!s) return '';
+    if (s.startsWith('//')) s = 'https:' + s;
+    return /^https?:\/\//i.test(s) ? s : '';
+  }
+
   function dedupeHttpUrls(raw, excludeMp3) {
     const seen = new Set();
     const out = [];
-    for (const u of raw) {
-      if (typeof u !== 'string' || !/^https?:\/\//i.test(u)) continue;
+    for (const item of raw) {
+      const u = normalizeMediaUrl(item);
+      if (!u) continue;
       if (excludeMp3 && /\.mp3(\?|#|$)/i.test(u)) continue;
       if (seen.has(u)) continue;
       seen.add(u);
@@ -324,27 +341,43 @@
   }
 
   function pickAudioUrls(meta) {
-    const list = (meta && meta.url_list) || null;
-    if (!list) return { url: '', backupUrls: [] };
+    const list = (meta && (meta.url_list || meta.urlList || meta.playAddr)) || null;
     let raw = [];
     if (Array.isArray(list)) {
       raw = list;
-    } else {
+    } else if (list && typeof list === 'object') {
       if (list.main_url) raw.push(list.main_url);
       if (list.backup_url) raw.push(list.backup_url);
       if (Array.isArray(list.url_list)) raw = raw.concat(list.url_list);
     }
+    if (!raw.length && meta && meta.playApi) raw.push(meta.playApi);
     const urls = dedupeHttpUrls(raw, false);
     return { url: urls[0] || '', backupUrls: urls.slice(1) };
   }
 
   function douyinParseDetail(json) {
-    const a = (json && (json.aweme_detail || json.aweme)) || json || {};
+    const a =
+      (json &&
+        (json.aweme_detail ||
+          json.awemeDetail ||
+          json.videoDetail ||
+          json.aweme ||
+          (Array.isArray(json.item_list) && json.item_list[0]) ||
+          (Array.isArray(json.aweme_details) && json.aweme_details[0]))) ||
+      json ||
+      {};
     const video = a.video || {};
     const title = String(a.desc || '').trim() || '抖音视频';
-    const cover = ((video.cover && video.cover.url_list) || (video.origin_cover && video.origin_cover.url_list) || [])[0] || '';
+    const coverRaw =
+      (video.cover && video.cover.url_list && video.cover.url_list[0]) ||
+      (video.origin_cover && video.origin_cover.url_list && video.origin_cover.url_list[0]) ||
+      (Array.isArray(video.coverUrlList) && video.coverUrlList[0]) ||
+      (typeof video.cover === 'string' ? video.cover : '');
+    const cover = normalizeMediaUrl(coverRaw);
 
-    const audioMeta = ((video.bit_rate_audio || [])[0] || {}).audio_meta || {};
+    const audioList = video.bit_rate_audio || video.bitRateAudio || [];
+    const firstAudio = audioList[0] || {};
+    const audioMeta = firstAudio.audio_meta || firstAudio.audioMeta || firstAudio;
     const audioUrls = pickAudioUrls(audioMeta);
     const audio = audioUrls.url
       ? {
@@ -368,22 +401,39 @@
       return cand.bandwidth > cur.bandwidth;
     }
 
-    for (const br of Array.isArray(video.bit_rate) ? video.bit_rate : []) {
-      const pa = br.play_addr || {};
-      const urls = dedupeHttpUrls(Array.isArray(pa.url_list) ? pa.url_list : [], true);
+    const rawRates = Array.isArray(video.bit_rate)
+      ? video.bit_rate
+      : Array.isArray(video.bitRateList)
+        ? video.bitRateList
+        : [];
+
+    for (const br of rawRates) {
+      const pa = br.play_addr || br.playAddr || {};
+      const rawUrlList = Array.isArray(pa)
+        ? pa
+        : Array.isArray(pa.url_list)
+          ? pa.url_list
+          : [];
+      const urls = dedupeHttpUrls(br.playApi ? [...rawUrlList, br.playApi] : rawUrlList, true);
       if (!urls.length) continue;
-      const w = Number(pa.width) || Number(video.width) || 0;
-      const h = Number(pa.height) || Number(video.height) || 0;
-      const fileCs = br.file_cs || pa.file_cs || '';
+      const w = Number(pa.width) || Number(br.width) || Number(video.width) || 0;
+      const h = Number(pa.height) || Number(br.height) || Number(video.height) || 0;
+      const fileCs = br.file_cs || br.fileCs || pa.file_cs || pa.fileCs || '';
+      const fmt = String(br.format || '').toLowerCase();
+      const fragmented = fmt === 'dash' || /\/media-video-/i.test(urls[0])
+        ? true
+        : fmt === 'mp4'
+          ? false
+          : !fileCs;
       const cand = {
         height: qualityHeight(w, h),
         width: w,
         rawHeight: h,
-        size: Number(pa.data_size) || 0,
-        bandwidth: Number(br.bit_rate) || 0,
-        codec: Number(br.is_bytevc1) ? 'hevc' : 'h264',
-        gear: br.gear_name || '',
-        fragmented: !fileCs,          // 没有 file_cs 的是 DASH 分片
+        size: Number(pa.data_size || pa.dataSize || br.dataSize || br.data_size) || 0,
+        bandwidth: Number(br.bit_rate || br.bitRate) || 0,
+        codec: Number(br.is_bytevc1 || br.isBytevc1 || br.isH265) ? 'hevc' : 'h264',
+        gear: br.gear_name || br.gearName || '',
+        fragmented,
         url: urls[0],
         backupUrls: urls.slice(1)
       };
@@ -391,17 +441,22 @@
       if (better(cand, cur)) byHeight.set(cand.height, cand);
     }
 
-    if (!byHeight.size && video.play_addr) {
-      const pa = video.play_addr;
-      const urls = dedupeHttpUrls(Array.isArray(pa.url_list) ? pa.url_list : [], true);
+    const fallbackPa = video.play_addr || video.playAddr;
+    if (!byHeight.size && fallbackPa) {
+      const rawList = Array.isArray(fallbackPa)
+        ? fallbackPa
+        : Array.isArray(fallbackPa.url_list)
+          ? fallbackPa.url_list
+          : [];
+      const urls = dedupeHttpUrls(rawList, true);
       if (urls.length) {
-        const w = Number(pa.width) || 0;
-        const h = Number(pa.height) || 0;
+        const w = Number(fallbackPa.width) || Number(video.width) || 0;
+        const h = Number(fallbackPa.height) || Number(video.height) || 0;
         byHeight.set(qualityHeight(w, h), {
           height: qualityHeight(w, h),
           width: w,
           rawHeight: h,
-          size: Number(pa.data_size) || 0,
+          size: Number(fallbackPa.data_size || fallbackPa.dataSize) || 0,
           bandwidth: 0,
           codec: 'h264',
           gear: '',
@@ -421,13 +476,14 @@
         note: audio && !v.fragmented ? '整段 MP4，不含声音' : ''
       }));
 
-    const isImagePost = !variants.length && ((Array.isArray(a.images) && a.images.length > 0) || a.aweme_type === 68);
+    const isImagePost = !variants.length && ((Array.isArray(a.images) && a.images.length > 0) || a.aweme_type === 68 || a.awemeType === 68);
+    const author = a.author || a.authorInfo || {};
 
     return {
-      id: String(a.aweme_id || ''),
+      id: String(a.aweme_id || a.awemeId || ''),
       title,
       cover,
-      owner: (a.author && (a.author.nickname || a.author.unique_id)) || '',
+      owner: author.nickname || author.unique_id || author.uniqueId || '',
       duration: msToSec(video.duration),
       variants,
       audio,
