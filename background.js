@@ -6,12 +6,16 @@
 importScripts('common.js', 'linkparse.js');
 
 const JOBS_KEY = 'jobs';
+const DOWNLOAD_JOBS_KEY = 'downloadJobs';
+const BLOB_DOWNLOADS_KEY = 'blobDownloads';
 const DOUYIN_HOOK_ID = 'dfy-douyin-hook';
 
 /** @type {Map<string, any>} jobId -> 任务 */
 const jobs = new Map();
 /** @type {Map<number, string>} downloadId -> jobId */
 const downloadJobs = new Map();
+/** @type {Map<number, string>} downloadId -> blobUrl */
+const blobDownloads = new Map();
 /** @type {Map<string, number>} host|referer -> ruleId */
 const refererRules = new Map();
 
@@ -31,10 +35,11 @@ function sleep(ms) {
 }
 
 function sanitizeName(s, fallback) {
-  let n = String(s || '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, ' ').replace(/\s+/g, ' ').trim();
-  if (!n) n = fallback || 'video';
-  if (n.length > 80) n = n.slice(0, 80);
-  return n.replace(/[. ]+$/, '') || (fallback || 'video');
+  return SniffUtil.sanitizeName(s, fallback);
+}
+
+function isHttpUrl(u) {
+  return typeof u === 'string' && /^https?:\/\//i.test(u);
 }
 
 function guessExt(url, kind) {
@@ -73,10 +78,48 @@ function schedulePersist() {
 
 async function persist() {
   try {
-    await chrome.storage.session.set({ [JOBS_KEY]: [...jobs.values()].slice(-40) });
+    await chrome.storage.session.set({
+      [JOBS_KEY]: [...jobs.values()].slice(-40),
+      [DOWNLOAD_JOBS_KEY]: [...downloadJobs.entries()].slice(-40),
+      [BLOB_DOWNLOADS_KEY]: [...blobDownloads.entries()].slice(-20)
+    });
   } catch (e) {
     console.warn('[persist]', e);
   }
+}
+
+async function syncDirectJob(job) {
+  if (!job.downloadId) {
+    job.status = 'error';
+    job.error = '下载任务未建立';
+    job.phase = '失败';
+    return;
+  }
+  try {
+    const items = await chrome.downloads.search({ id: job.downloadId });
+    const item = items && items[0];
+    if (!item) {
+      job.status = 'error';
+      job.error = '下载记录已不存在';
+      job.phase = '已中断';
+      return;
+    }
+    if (item.bytesReceived != null) job.bytes = item.bytesReceived;
+    if (item.totalBytes > 0) job.total = item.totalBytes;
+    if (item.state === 'complete') {
+      job.status = 'done';
+      job.phase = '已完成';
+      job.done = job.total || job.bytes;
+      job.bytes = job.total || job.bytes;
+    } else if (item.state === 'interrupted') {
+      job.status = 'error';
+      job.phase = '失败';
+      job.error = '下载中断：' + (item.error || '未知原因');
+    } else {
+      job.status = item.paused ? 'paused' : 'running';
+      job.phase = item.paused ? '已暂停' : '下载中';
+    }
+  } catch (_) {}
 }
 
 async function restore() {
@@ -85,25 +128,56 @@ async function restore() {
     if (Array.isArray(all[JOBS_KEY])) {
       for (const j of all[JOBS_KEY]) jobs.set(j.id, j);
     }
+    if (Array.isArray(all[DOWNLOAD_JOBS_KEY])) {
+      for (const pair of all[DOWNLOAD_JOBS_KEY]) {
+        if (Array.isArray(pair) && pair.length === 2) downloadJobs.set(pair[0], pair[1]);
+      }
+    }
+    if (Array.isArray(all[BLOB_DOWNLOADS_KEY])) {
+      for (const pair of all[BLOB_DOWNLOADS_KEY]) {
+        if (Array.isArray(pair) && pair.length === 2) blobDownloads.set(pair[0], pair[1]);
+      }
+    }
+
     let hasOffscreen = false;
     try {
       hasOffscreen = (await chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] })).length > 0;
     } catch (_) {}
-    if (!hasOffscreen) {
-      for (const job of jobs.values()) {
-        if (job.status === 'running' || job.status === 'pending') {
+
+    let hasActiveJob = false;
+    for (const job of jobs.values()) {
+      if (job.status === 'running' || job.status === 'pending' || job.status === 'paused') {
+        if (job.type === 'direct') {
+          await syncDirectJob(job);
+        } else if (!hasOffscreen && (job.status === 'running' || job.status === 'pending')) {
           job.status = 'error';
           job.error = '后台已重启，任务中断，请重新下载';
           job.phase = '已中断';
         }
       }
+      if (job.status === 'running' || job.status === 'pending' || job.status === 'paused') {
+        hasActiveJob = true;
+      }
     }
+
+    if (!hasActiveJob) {
+      try {
+        const rules = await chrome.declarativeNetRequest.getSessionRules();
+        if (rules.length) {
+          await chrome.declarativeNetRequest.updateSessionRules({
+            removeRuleIds: rules.map((r) => r.id)
+          });
+          refererRules.clear();
+        }
+      } catch (_) {}
+    }
+
     schedulePersist();
   } catch (e) {
     console.warn('[restore]', e);
   }
 }
-restore();
+const ready = restore();
 
 function setJob(job) {
   jobs.set(job.id, job);
@@ -126,23 +200,48 @@ function failJob(jobId, message) {
 
 /* ============================== Referer 规则 ============================== */
 
+function expandPlatformHosts(hosts, pageUrl) {
+  const list = [...hosts];
+  if (/bilibili\.com/i.test(pageUrl)) {
+    list.push('bilivideo.com', 'bilivideo.cn');
+  } else if (/douyin\.com|iesdouyin\.com/i.test(pageUrl)) {
+    list.push('douyinvod.com');
+  }
+  return [...new Set(list.filter(Boolean))];
+}
+
+async function syncSessionRefererRules() {
+  try {
+    const rules = await chrome.declarativeNetRequest.getSessionRules();
+    ruleSeq = rules.reduce((m, r) => Math.max(m, r.id), 100) + 1;
+    for (const r of rules) {
+      const dom = r.condition && r.condition.requestDomains && r.condition.requestDomains[0];
+      const hdr = r.action && r.action.requestHeaders && r.action.requestHeaders[0];
+      if (dom && hdr && hdr.value) {
+        refererRules.set(dom + '|' + hdr.value, r.id);
+      }
+    }
+  } catch (_) {
+    if (!ruleSeq) ruleSeq = 1001;
+  }
+}
+
 async function addRefererHosts(hosts, pageUrl) {
   if (!Array.isArray(hosts) || !hosts.length) return [];
   if (!pageUrl || !/^https?:/i.test(pageUrl)) return [];
   const referer = pageUrl.split('#')[0];
 
   if (!ruleSeq) {
-    try {
-      const rules = await chrome.declarativeNetRequest.getSessionRules();
-      ruleSeq = rules.reduce((m, r) => Math.max(m, r.id), 100) + 1;
-    } catch (_) {
-      ruleSeq = 1001;
-    }
+    await syncSessionRefererRules();
   }
 
+  const expanded = expandPlatformHosts(hosts, pageUrl);
+  const bgTabId = typeof chrome.declarativeNetRequest.TAB_ID_NONE === 'number'
+    ? chrome.declarativeNetRequest.TAB_ID_NONE
+    : -1;
+
   const addRules = [];
-  for (const host of [...new Set(hosts)].slice(0, 10)) {
-    if (!host) continue;
+  for (const host of expanded.slice(0, 12)) {
     const key = host + '|' + referer;
     if (refererRules.has(key)) continue;
     const id = ruleSeq++;
@@ -156,6 +255,7 @@ async function addRefererHosts(hosts, pageUrl) {
       },
       condition: {
         requestDomains: [host],
+        tabIds: [bgTabId],
         resourceTypes: ['xmlhttprequest', 'media', 'other', 'object']
       }
     });
@@ -168,7 +268,6 @@ async function addRefererHosts(hosts, pageUrl) {
     console.warn('[dnr] add rules failed', e);
     return [];
   }
-  setTimeout(() => removeRefererRules(addRules.map((r) => r.id)), 30 * 60 * 1000);
   return addRules.map((r) => r.id);
 }
 
@@ -230,9 +329,9 @@ async function callOffscreen(msg, timeoutMs) {
 /* ============================== B 站解析 ============================== */
 
 async function fetchBiliJson(url) {
+  await addRefererHosts(['api.bilibili.com'], 'https://www.bilibili.com/');
   const res = await fetch(url, {
-    credentials: 'include',
-    headers: { Referer: 'https://www.bilibili.com/' }
+    credentials: 'include'
   });
   if (!res.ok) throw new Error('B站接口请求失败：HTTP ' + res.status);
   return await res.json();
@@ -316,13 +415,14 @@ async function readDouyinCapture(tabId) {
 }
 
 /**
- * 抖音的播放地址只出现在页面自己发出的 /aweme/v1/web/aweme/detail/ 响应里（带签名，后台直接请求会 403）。
+ * 抖音的播放地址只出现在页面自己发出的 /aweme/v1|v2/web/aweme/detail/ 响应里（带签名，后台直接请求会 403）。
  * 所以这里短暂开一个不抢焦点的后台标签页，用 document_start 注入的 hook 把响应抓下来，拿到数据就关掉。
  */
-async function captureDouyin(id) {
+async function captureDouyin(info) {
   await ensureDouyinHook();
+  const segment = info.subKind === 'note' ? 'note/' : 'video/';
   const tab = await chrome.tabs.create({
-    url: 'https://www.douyin.com/video/' + encodeURIComponent(id) + '?dfy_capture=1',
+    url: 'https://www.douyin.com/' + segment + encodeURIComponent(info.id) + '?dfy_capture=1',
     active: false
   });
   try {
@@ -341,15 +441,21 @@ async function captureDouyin(id) {
 }
 
 async function resolveDouyin(info) {
-  const cap = await captureDouyin(info.id);
+  const cap = await captureDouyin(info);
   const data = LinkParse.douyinParseDetail(cap.data);
+  if (data.isImagePost && !data.variants.length) {
+    throw new Error('这是一条抖音图文笔记，暂不支持作为视频下载');
+  }
+  data.variants = data.variants.filter((v) => isHttpUrl(v.url));
+  if (data.audio && !isHttpUrl(data.audio.url)) data.audio = null;
   if (!data.variants.length) throw new Error('这条抖音视频没有找到可下载的画面');
+  const pagePrefix = info.subKind === 'note' ? 'https://www.douyin.com/note/' : 'https://www.douyin.com/video/';
   return {
     ok: true,
     result: Object.assign({}, data, {
       kind: 'douyin',
       source: 'douyin',
-      pageUrl: 'https://www.douyin.com/video/' + info.id,
+      pageUrl: pagePrefix + info.id,
       note: data.audio ? '' : '这条视频的 MP4 自带声音，直接下载即可。'
     })
   };
@@ -425,11 +531,14 @@ async function resolveMedia({ url, pageUrl, kind }) {
 async function startHls({ url, pageUrl, title, height }) {
   await addRefererForUrls(pageUrl, [url]);
   const jobId = newJobId();
+  const baseName = sanitizeName(title);
+  const h = Number(height) || 0;
+  const hasHeightSuffix = h && new RegExp('(?:^|[\\s_.-])' + h + 'p$', 'i').test(baseName);
   const job = {
     id: jobId,
     type: 'hls',
     title: title || '视频',
-    filename: sanitizeName(title) + '.ts',
+    filename: baseName + (h && !hasHeightSuffix ? '_' + h + 'p' : '') + '.ts',
     status: 'running',
     phase: '准备中',
     done: 0,
@@ -470,9 +579,11 @@ async function startDash({ url, pageUrl, title, kind, repIndex }) {
  * 画面和声音是两条独立轨道时（抖音 / B 站的 DASH），分别下载后在扩展里合并成一个 mp4。
  * 合并由离屏文档完成：mux.js 在分片级别拼 moov / 交错 moof+mdat。
  */
-async function startMerge({ videoUrl, audioUrl, pageUrl, title }) {
-  if (!/^https?:/i.test(videoUrl || '') || !/^https?:/i.test(audioUrl || '')) throw new Error('链接不合法');
-  await addRefererForUrls(pageUrl, [videoUrl, audioUrl]);
+async function startMerge({ videoUrl, audioUrl, videoBackupUrls, audioBackupUrls, pageUrl, title }) {
+  if (!isHttpUrl(videoUrl) || !isHttpUrl(audioUrl)) throw new Error('链接不合法');
+  const vBackups = Array.isArray(videoBackupUrls) ? videoBackupUrls.filter(isHttpUrl) : [];
+  const aBackups = Array.isArray(audioBackupUrls) ? audioBackupUrls.filter(isHttpUrl) : [];
+  await addRefererForUrls(pageUrl, [videoUrl, audioUrl, ...vBackups, ...aBackups]);
   const jobId = newJobId();
   const job = {
     id: jobId,
@@ -487,9 +598,19 @@ async function startMerge({ videoUrl, audioUrl, pageUrl, title }) {
     createdAt: Date.now()
   };
   setJob(job);
-  callOffscreen({ type: 'start-merge', jobId, videoUrl, audioUrl, pageUrl, title }, 20000).catch((e) =>
-    failJob(jobId, String((e && e.message) || e))
-  );
+  callOffscreen(
+    {
+      type: 'start-merge',
+      jobId,
+      videoUrl,
+      audioUrl,
+      videoBackupUrls: vBackups,
+      audioBackupUrls: aBackups,
+      pageUrl,
+      title
+    },
+    20000
+  ).catch((e) => failJob(jobId, String((e && e.message) || e)));
   return { ok: true, jobId };
 }
 
@@ -555,33 +676,49 @@ async function cancelJob(jobId) {
 }
 
 chrome.downloads.onChanged.addListener((delta) => {
-  const jobId = downloadJobs.get(delta.id);
-  if (!jobId) return;
-  const job = jobs.get(jobId);
-  if (!job) return;
+  (async () => {
+    await ready;
 
-  if (delta.bytesReceived && delta.bytesReceived.current != null) job.bytes = delta.bytesReceived.current;
-  if (delta.totalBytes && delta.totalBytes.current) job.total = delta.totalBytes.current;
+    if (delta.state && (delta.state.current === 'complete' || delta.state.current === 'interrupted')) {
+      const blobUrl = blobDownloads.get(delta.id);
+      if (blobUrl) {
+        blobDownloads.delete(delta.id);
+        schedulePersist();
+        sendToRuntime({ target: 'offscreen', type: 'revoke-blob', blobUrl });
+      }
+    }
 
-  if (delta.state && delta.state.current === 'complete') {
-    job.status = 'done';
-    job.phase = '已完成';
-    job.done = job.total || job.bytes;
-    job.bytes = job.total || job.bytes;
-  } else if (delta.state && delta.state.current === 'interrupted') {
-    job.status = 'error';
-    job.phase = '失败';
-    job.error = '下载中断：' + ((delta.error && delta.error.current) || '未知原因');
-  } else if (delta.paused) {
-    job.status = delta.paused.current ? 'paused' : 'running';
-    job.phase = delta.paused.current ? '已暂停' : '下载中';
-  }
-  setJob(job);
+    const jobId = downloadJobs.get(delta.id);
+    if (!jobId) return;
+    const job = jobs.get(jobId);
+    if (!job) return;
+
+    if (delta.bytesReceived && delta.bytesReceived.current != null) job.bytes = delta.bytesReceived.current;
+    if (delta.totalBytes && delta.totalBytes.current) job.total = delta.totalBytes.current;
+
+    if (delta.state && delta.state.current === 'complete') {
+      job.status = 'done';
+      job.phase = '已完成';
+      job.done = job.total || job.bytes;
+      job.bytes = job.total || job.bytes;
+      downloadJobs.delete(delta.id);
+    } else if (delta.state && delta.state.current === 'interrupted') {
+      job.status = 'error';
+      job.phase = '失败';
+      job.error = '下载中断：' + ((delta.error && delta.error.current) || '未知原因');
+      downloadJobs.delete(delta.id);
+    } else if (delta.paused) {
+      job.status = delta.paused.current ? 'paused' : 'running';
+      job.phase = delta.paused.current ? '已暂停' : '下载中';
+    }
+    setJob(job);
+  })().catch((e) => console.warn('[downloads.onChanged]', e));
 });
 
 /* ============================== 消息 ============================== */
 
 async function handleMessage(msg) {
+  await ready;
   try {
     return await dispatchMessage(msg);
   } catch (e) {
@@ -621,6 +758,10 @@ async function dispatchMessage(msg) {
           filename: msg.filename || 'video.mp4',
           saveAs: false
         });
+        if (downloadId && msg.blobUrl) {
+          blobDownloads.set(downloadId, msg.blobUrl);
+          schedulePersist();
+        }
         return { ok: true, downloadId };
       } catch (e) {
         return { ok: false, error: String((e && e.message) || e) };
@@ -671,6 +812,7 @@ async function dispatchMessage(msg) {
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (sender && sender.id && sender.id !== chrome.runtime.id) return;
   if (!msg || typeof msg !== 'object') return;
   if (msg.target === 'offscreen') return; // 交给离屏文档
   handleMessage(msg, sender)

@@ -327,7 +327,15 @@ async function downloadVariant(index) {
         toast('没有找到这条视频的声音轨，请点「仅画面」', true);
         return;
       }
-      out = await bg({ type: 'start-merge', videoUrl: v.url, audioUrl, pageUrl: res.pageUrl, title });
+      out = await bg({
+        type: 'start-merge',
+        videoUrl: v.url,
+        audioUrl,
+        videoBackupUrls: v.backupUrls || [],
+        audioBackupUrls: v.audioBackupUrls || (res.audio && res.audio.backupUrls) || [],
+        pageUrl: res.pageUrl,
+        title
+      });
       if (out.ok) toast('开始下载：画面 + 声音，完成后自动合并');
     } else {
       out = await bg({ type: 'start-direct', url: v.url, pageUrl: res.pageUrl, title, size: v.size || 0 });
@@ -390,15 +398,16 @@ async function refreshJobs() {
   renderJobs();
 }
 
+function isSegmentJob(job) {
+  return job.type === 'hls' || job.type === 'dash';
+}
+
 function jobPercent(job) {
   if (job.status === 'done') return 100;
-  // 分片任务（HLS / DASH / 合并）的 total 是分片数或合并步骤数，进度看 done/total；
-  // 直链任务的 total 是字节数，进度看 bytes/total。
-  if (job.done && job.total && job.done <= job.total) {
-    return Math.min(100, Math.round((job.done / job.total) * 100));
+  if (isSegmentJob(job)) {
+    return job.total > 0 ? Math.min(100, Math.round(((job.done || 0) / job.total) * 100)) : 0;
   }
-  if (job.total) return Math.min(100, Math.round((job.bytes / job.total) * 100));
-  return 0;
+  return job.total > 0 ? Math.min(100, Math.round(((job.bytes || 0) / job.total) * 100)) : 0;
 }
 
 function renderJobs() {
@@ -422,9 +431,13 @@ function renderJobs() {
 
     const bits = [];
     if (job.phase) bits.push(job.phase);
-    if (job.bytes) bits.push(fmtSize(job.bytes));
-    if (job.total) bits.push('共 ' + fmtSize(job.total));
-    else if (job.total === 0 && job.done && job.total) bits.push('共 ' + fmtSize(job.total));
+    if (isSegmentJob(job)) {
+      if (job.total > 0) bits.push((job.done || 0) + '/' + job.total + ' 片');
+      if (job.bytes) bits.push(fmtSize(job.bytes));
+    } else {
+      if (job.bytes) bits.push(fmtSize(job.bytes));
+      if (job.total > 0) bits.push('共 ' + fmtSize(job.total));
+    }
 
     const metaText = bad ? (job.error || '失败') : bits.join(' · ');
 
@@ -492,6 +505,7 @@ function shorten(url, max) {
 async function autoFromCurrentTab() {
   try {
     const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    if ($('#linkInput').value.trim() || state.busy) return;
     const url = (tabs && tabs[0] && tabs[0].url) || '';
     if (!url) return;
     const info = LinkParse.detectLink(url);
@@ -511,11 +525,16 @@ function init() {
   $('#linkInput').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') parseLink(e.target.value);
   });
+  if (chrome.runtime && chrome.runtime.onMessage) {
+    chrome.runtime.onMessage.addListener((msg) => {
+      if (msg && msg.type === 'jobs-updated') refreshJobs();
+    });
+  }
 
   loadPref();
   renderResult();
   refreshJobs();
-  setInterval(refreshJobs, 900);
+  setInterval(refreshJobs, 3000);
   autoFromCurrentTab();
 }
 

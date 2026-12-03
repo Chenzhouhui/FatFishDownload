@@ -7,10 +7,16 @@
 const CONCURRENCY = 4;
 const MAX_SEGMENTS = 20000;
 
+const util = typeof SniffUtil !== 'undefined'
+  ? SniffUtil
+  : (typeof require === 'function' ? require('./common.js') : null);
+
 /** @type {Map<string, AbortController>} */
 const active = new Map();
-/** @type {Map<string, CryptoKey>} */
+/** @type {Map<string, Promise<CryptoKey>>} */
 const keyCache = new Map();
+/** @type {Map<string, any>} */
+const blobRevokeTimers = new Map();
 
 /* ============================== 基础工具 ============================== */
 
@@ -49,9 +55,10 @@ function parseIsoDuration(value) {
 }
 
 function hexToBytes(hex) {
-  const h = String(hex).replace(/^0x/i, '');
-  const out = new Uint8Array(h.length / 2);
-  for (let i = 0; i < out.length; i++) out[i] = parseInt(h.substr(i * 2, 2), 16);
+  const clean = String(hex || '').replace(/^0x/i, '').replace(/\s+/g, '');
+  const h = clean.padStart(32, '0').slice(-32);
+  const out = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) out[i] = parseInt(h.slice(i * 2, i * 2 + 2), 16) || 0;
   return out;
 }
 
@@ -272,8 +279,8 @@ function resolveBase(el, parentBase) {
 
 /** 替换 DASH 模板中的 $Number$ / $Time$ / $RepresentationID$ / $Bandwidth$ */
 function fillTemplate(tpl, vars) {
-  return String(tpl).replace(/\$(\$|[A-Za-z]+)(?:%0(\d+)d)?\$/g, (match, name, pad) => {
-    if (name === '$') return '$';
+  return String(tpl).replace(/\$\$|\$([A-Za-z]+)(?:%0(\d+)d)?\$/g, (match, name, pad) => {
+    if (match === '$$') return '$';
     if (!(name in vars)) return match;
     const v = String(vars[name]);
     return pad ? v.padStart(parseInt(pad, 10), '0') : v;
@@ -466,21 +473,26 @@ async function fetchBuf(url, headers, signal) {
   throw lastError || new Error('下载分片失败');
 }
 
-async function getKey(uri) {
+async function getKey(uri, signal) {
   if (keyCache.has(uri)) return keyCache.get(uri);
-  const res = await fetch(uri, { credentials: 'include', cache: 'no-store' });
-  if (!res.ok) throw new Error('获取解密密钥失败：HTTP ' + res.status);
-  const raw = await res.arrayBuffer();
-  const key = await crypto.subtle.importKey('raw', raw, { name: 'AES-CBC' }, false, ['decrypt']);
-  keyCache.set(uri, key);
-  return key;
+  const promise = (async () => {
+    const raw = await fetchBuf(uri, {}, signal);
+    return await crypto.subtle.importKey('raw', raw, { name: 'AES-CBC' }, false, ['decrypt']);
+  })();
+  keyCache.set(uri, promise);
+  try {
+    return await promise;
+  } catch (e) {
+    keyCache.delete(uri);
+    throw e;
+  }
 }
 
-async function decryptSegment(buf, segment, keyInfo) {
+async function decryptSegment(buf, segment, keyInfo, signal) {
   if (keyInfo.method === 'SAMPLE-AES') throw new Error('该视频使用 SAMPLE-AES 加密，暂不支持下载');
   if (keyInfo.method !== 'AES-128') throw new Error('不支持的加密方式：' + keyInfo.method);
   if (!keyInfo.uri) throw new Error('缺少解密密钥地址');
-  const key = await getKey(keyInfo.uri);
+  const key = await getKey(keyInfo.uri, signal);
   let iv;
   if (keyInfo.iv) {
     iv = hexToBytes(keyInfo.iv);
@@ -498,6 +510,9 @@ async function decryptSegment(buf, segment, keyInfo) {
 /* ============================== 保存与命名 ============================== */
 
 function sanitizeName(s, fallback) {
+  if (util && typeof util.sanitizeName === 'function') {
+    return util.sanitizeName(s, fallback);
+  }
   let n = String(s || '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, ' ').replace(/\s+/g, ' ').trim();
   if (!n) n = fallback || 'video';
   if (n.length > 80) n = n.slice(0, 80);
@@ -507,9 +522,23 @@ function sanitizeName(s, fallback) {
 function buildFileName(title, height, ext, suffix) {
   const base = sanitizeName(title);
   const parts = [base];
-  if (height) parts.push(height + 'p');
+  const h = Number(height) || 0;
+  const hasHeight = h && new RegExp('(?:^|[\\s_.-])' + h + 'p$', 'i').test(base);
+  if (h && !hasHeight) parts.push(h + 'p');
   if (suffix) parts.push(suffix);
   return parts.join('_') + ext;
+}
+
+function revokeBlobUrl(blobUrl) {
+  if (!blobUrl) return;
+  const timer = blobRevokeTimers.get(blobUrl);
+  if (timer) {
+    clearTimeout(timer);
+    blobRevokeTimers.delete(blobUrl);
+  }
+  try {
+    URL.revokeObjectURL(blobUrl);
+  } catch (_) {}
 }
 
 async function saveBlob(blob, filename) {
@@ -529,7 +558,8 @@ async function saveBlob(blob, filename) {
     a.click();
     a.remove();
   }
-  setTimeout(() => URL.revokeObjectURL(blobUrl), saved ? 120000 : 300000);
+  const timer = setTimeout(() => revokeBlobUrl(blobUrl), saved ? 120000 : 300000);
+  blobRevokeTimers.set(blobUrl, timer);
   return filename;
 }
 
@@ -594,7 +624,7 @@ async function downloadSegments(segments, signal, onProgress, decrypt) {
         seg.range ? { Range: 'bytes=' + seg.range.offset + '-' + (seg.range.offset + seg.range.length - 1) } : {},
         signal
       );
-      if (decrypt && seg.key) buf = await decrypt(buf, seg, seg.key);
+      if (decrypt && seg.key) buf = await decrypt(buf, seg, seg.key, signal);
       parts[index] = new Blob([buf]);
       done += 1;
       bytes += buf.byteLength;
@@ -742,7 +772,10 @@ async function runDashJob(msg) {
 async function fetchBlobTracked(url, signal, onBytes) {
   const res = await fetch(url, { credentials: 'include', signal });
   if (!res.ok) throw new Error('下载失败：HTTP ' + res.status);
-  const total = Number(res.headers.get('content-length') || 0) || 0;
+  const info = util
+    ? util.sizeFromResponse(res.status, (n) => res.headers.get(n) || '')
+    : { size: Number(res.headers.get('content-length') || 0) || 0 };
+  const total = info.size || Number(res.headers.get('content-length') || 0) || 0;
   if (!res.body) {
     const buf = await res.arrayBuffer();
     onBytes(buf.byteLength, total || buf.byteLength);
@@ -761,23 +794,46 @@ async function fetchBlobTracked(url, signal, onBytes) {
   return new Blob(chunks, { type: 'video/mp4' });
 }
 
+async function fetchBlobWithFallback(urls, pageUrl, signal, onBytes) {
+  const candidates = [...new Set((urls || []).filter(Boolean))];
+  if (!candidates.length) throw new Error('没有可用的下载地址');
+  await ensureReferer(candidates, pageUrl);
+
+  let lastError = null;
+  for (let i = 0; i < candidates.length; i++) {
+    const targetUrl = candidates[i];
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (signal.aborted) throw new DOMException('已取消', 'AbortError');
+      try {
+        return await fetchBlobTracked(targetUrl, signal, onBytes);
+      } catch (e) {
+        if (e && e.name === 'AbortError') throw e;
+        lastError = e;
+        await sleep(350 * (attempt + 1));
+      }
+    }
+  }
+  throw lastError || new Error('下载失败');
+}
+
 /**
  * 抖音等站点的画面和声音是两个分片 MP4：分别下载后交给 SniffMux 在分片级别合并。
  */
 async function runMergeJob(msg) {
-  const { jobId, videoUrl, audioUrl, pageUrl, title } = msg;
+  const { jobId, videoUrl, audioUrl, videoBackupUrls, audioBackupUrls, pageUrl, title } = msg;
   const ctrl = new AbortController();
   active.set(jobId, ctrl);
   const progress = makeProgress(jobId);
 
   try {
-    await ensureReferer([videoUrl, audioUrl], pageUrl);
+    const vCandidates = [videoUrl, ...(Array.isArray(videoBackupUrls) ? videoBackupUrls : [])].filter(Boolean);
+    const aCandidates = [audioUrl, ...(Array.isArray(audioBackupUrls) ? audioBackupUrls : [])].filter(Boolean);
 
     let expected = 0;
     let base = 0;
 
     progress({ phase: '下载画面', force: true, bytes: 0, total: 0 });
-    const videoBlob = await fetchBlobTracked(videoUrl, ctrl.signal, (loaded, total) => {
+    const videoBlob = await fetchBlobWithFallback(vCandidates, pageUrl, ctrl.signal, (loaded, total) => {
       if (total) expected = total;
       progress({ phase: '下载画面', bytes: base + loaded, total: expected });
     });
@@ -786,7 +842,7 @@ async function runMergeJob(msg) {
 
     const videoTotal = expected;
     progress({ phase: '下载声音', force: true, bytes: base, total: expected });
-    const audioBlob = await fetchBlobTracked(audioUrl, ctrl.signal, (loaded, total) => {
+    const audioBlob = await fetchBlobWithFallback(aCandidates, pageUrl, ctrl.signal, (loaded, total) => {
       if (total) expected = videoTotal + total;
       progress({ phase: '下载声音', bytes: base + loaded, total: expected });
     });
@@ -838,10 +894,17 @@ async function handleResolve(msg) {
 
   const master = parseMasterPlaylist(text, url);
   if (master.variants.length) {
+    const hasSeparateAudio =
+      master.media.some((m) => m.type === 'AUDIO' && m.uri) &&
+      master.variants.some((v) => v.audioGroup);
     return {
       ok: true,
       kind: 'hls',
       master: true,
+      hasSeparateAudio,
+      note: hasSeparateAudio
+        ? '该 HLS 流采用音画分离（EXT-X-MEDIA 独立音轨），当前下载仅包含画面；如需有声文件请配合 ffmpeg 合并音轨。'
+        : '',
       variants: master.variants.map((v) => ({
         height: v.height,
         width: v.width,
@@ -944,6 +1007,29 @@ if (typeof document !== 'undefined' && typeof chrome !== 'undefined' && chrome.r
       return;
     }
 
+    if (msg.type === 'revoke-blob') {
+      revokeBlobUrl(msg.blobUrl);
+      sendResponse({ ok: true });
+      return;
+    }
+
     sendResponse({ ok: false, error: '未知消息：' + msg.type });
   });
+}
+
+if (typeof module === 'object' && module.exports) {
+  module.exports = {
+    parseAttrs,
+    parseByteRange,
+    parseIsoDuration,
+    hexToBytes,
+    parseMasterPlaylist,
+    pickVariant,
+    parseMediaPlaylist,
+    fillTemplate,
+    parseMpd,
+    buildFileName,
+    decryptSegment,
+    handleResolve
+  };
 }

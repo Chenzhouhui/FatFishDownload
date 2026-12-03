@@ -48,14 +48,34 @@
     return Number.isFinite(p) && p > 0 ? p : 1;
   }
 
-  function detectLink(raw) {
-    let input = String(raw || '').trim();
-    if (!input) return { kind: 'unknown' };
+  function extractCandidate(raw) {
+    const text = String(raw || '').trim();
+    if (!text) return '';
 
-    // 只输入了 BV 号 / av 号
-    if (/^BV[0-9A-Za-z]{10}$/i.test(input)) input = 'https://www.bilibili.com/video/' + normalizeBv(input);
-    else if (/^av\d+$/i.test(input)) input = 'https://www.bilibili.com/video/' + input.toLowerCase();
-    else if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(input)) input = 'https://' + input;
+    const urlMatch = text.match(/https?:\/\/[^\s"'<>【】《》，。；：！？、“”‘’（）]+/i);
+    if (urlMatch) {
+      return urlMatch[0].replace(/[,.;:!?]+$/, '');
+    }
+
+    const bvMatch = text.match(/(?:^|[^0-9A-Za-z])(BV[0-9A-Za-z]{10})(?=$|[^0-9A-Za-z])/i);
+    if (bvMatch) {
+      return 'https://www.bilibili.com/video/' + normalizeBv(bvMatch[1]);
+    }
+
+    const avMatch = text.match(/(?:^|[^0-9A-Za-z])(av\d+)(?=$|[^0-9A-Za-z])/i);
+    if (avMatch) {
+      return 'https://www.bilibili.com/video/' + avMatch[1].toLowerCase();
+    }
+
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) {
+      return 'https://' + text;
+    }
+    return text;
+  }
+
+  function detectLink(raw) {
+    const input = extractCandidate(raw);
+    if (!input) return { kind: 'unknown' };
 
     let u;
     try {
@@ -69,14 +89,20 @@
     if (host === 'v.douyin.com') {
       return { kind: 'douyin-short', code: trimSlashes(path), url: u.href };
     }
-    if (/(^|\.)douyin\.com$/.test(host)) {
-      const m = path.match(/\/(?:video|note|slides)\/(\d{6,})/);
-      if (m) return { kind: 'douyin', id: m[1], url: u.href };
-      return { kind: 'unknown', url: u.href };
-    }
-    if (/(^|\.)iesdouyin\.com$/.test(host)) {
-      const m = path.match(/\/(?:share\/(?:video|slides)|video)\/(\d{6,})/);
-      if (m) return { kind: 'douyin', id: m[1], url: u.href };
+    if (/(^|\.)douyin\.com$/.test(host) || /(^|\.)iesdouyin\.com$/.test(host)) {
+      const m = path.match(/\/(?:share\/)?(video|note|slides)\/(\d{6,})/);
+      if (m) {
+        return {
+          kind: 'douyin',
+          id: m[2],
+          subKind: m[1] === 'video' ? 'video' : 'note',
+          url: u.href
+        };
+      }
+      const modalId = u.searchParams.get('modal_id') || u.searchParams.get('vid') || '';
+      if (/^\d{6,}$/.test(modalId)) {
+        return { kind: 'douyin', id: modalId, subKind: 'video', url: u.href };
+      }
       return { kind: 'unknown', url: u.href };
     }
 
@@ -84,9 +110,9 @@
       return { kind: 'bilibili-short', code: trimSlashes(path), url: u.href };
     }
     if (/(^|\.)bilibili\.com$/.test(host)) {
-      const bv = path.match(/\/video\/(BV[0-9A-Za-z]{10})/i);
+      const bv = path.match(/\/(?:s\/)?video\/(BV[0-9A-Za-z]{10})/i);
       if (bv) return { kind: 'bilibili', bvid: normalizeBv(bv[1]), page: pageOf(u), url: u.href };
-      const av = path.match(/\/video\/av(\d+)/i);
+      const av = path.match(/\/(?:s\/)?video\/av(\d+)/i);
       if (av) return { kind: 'bilibili', aid: Number(av[1]), page: pageOf(u), url: u.href };
       return { kind: 'unknown', url: u.href };
     }
@@ -142,8 +168,32 @@
     };
   }
 
-  function urlOf(rep) {
-    return rep && (rep.baseUrl || rep.base_url || rep.baseURL) || '';
+  function isPcdnUrl(u) {
+    return /mcdn\.bilivideo|szbdyd\.com/i.test(String(u || ''));
+  }
+
+  function urlsOf(rep) {
+    if (!rep) return { url: '', backupUrls: [] };
+    const raw = [];
+    const primary = rep.baseUrl || rep.base_url || rep.baseURL;
+    if (primary) raw.push(primary);
+    const backups = rep.backupUrl || rep.backup_url;
+    if (Array.isArray(backups)) {
+      for (const b of backups) {
+        if (b) raw.push(b);
+      }
+    }
+    const seen = new Set();
+    const normal = [];
+    const pcdn = [];
+    for (const u of raw) {
+      if (!/^https?:\/\//i.test(u) || seen.has(u)) continue;
+      seen.add(u);
+      if (isPcdnUrl(u)) pcdn.push(u);
+      else normal.push(u);
+    }
+    const ordered = normal.concat(pcdn);
+    return { url: ordered[0] || '', backupUrls: ordered.slice(1) };
   }
 
   function codecRank(codecs) {
@@ -152,6 +202,22 @@
     if (c.indexOf('hev') === 0 || c.indexOf('hvc') === 0) return 1;
     if (c.indexOf('av01') === 0) return 2;
     return 3;
+  }
+
+  function audioCodecRank(a) {
+    const c = String((a && a.codecs) || '').toLowerCase();
+    const id = Number((a && a.id) || 0);
+    if (c.indexOf('mp4a') >= 0 || id === 30280 || id === 30232 || id === 30216) return 0;
+    if (
+      c.indexOf('ec-3') >= 0 ||
+      c.indexOf('ac-3') >= 0 ||
+      c.indexOf('flac') >= 0 ||
+      id === 30250 ||
+      id === 30251
+    ) {
+      return 2;
+    }
+    return 1;
   }
 
   function biliParsePlayurl(json) {
@@ -163,11 +229,16 @@
     const quality = d.quality || 0;
     const accept = Array.isArray(d.accept_quality) ? d.accept_quality : [];
 
-    const audioList = ((d.dash && d.dash.audio) || []).slice().sort((a, b) => (b.bandwidth || 0) - (a.bandwidth || 0));
+    const audioList = ((d.dash && d.dash.audio) || [])
+      .filter((a) => !!urlsOf(a).url)
+      .slice()
+      .sort((a, b) => audioCodecRank(a) - audioCodecRank(b) || (b.bandwidth || 0) - (a.bandwidth || 0));
     const first = audioList[0];
-    const audio = first
+    const firstUrls = urlsOf(first);
+    const audio = first && firstUrls.url
       ? {
-          url: urlOf(first),
+          url: firstUrls.url,
+          backupUrls: firstUrls.backupUrls,
           codecs: first.codecs || '',
           bandwidth: first.bandwidth || 0,
           id: first.id || 0,
@@ -180,8 +251,8 @@
     if (dashVideo.length) {
       const groups = new Map();
       for (const v of dashVideo) {
-        const url = urlOf(v);
-        if (!url) continue;
+        const uInfo = urlsOf(v);
+        if (!uInfo.url) continue;
         const height = v.height || 0;
         const rank = codecRank(v.codecs);
         const cur = groups.get(height);
@@ -191,7 +262,8 @@
             width: v.width || 0,
             codecs: v.codecs || '',
             bandwidth: v.bandwidth || 0,
-            url,
+            url: uInfo.url,
+            backupUrls: uInfo.backupUrls,
             rank,
             id: v.id || 0
           });
@@ -204,8 +276,10 @@
           codecs: v.codecs,
           bandwidth: v.bandwidth,
           url: v.url,
+          backupUrls: v.backupUrls,
           quality: biliQualityName(v.id || quality),
           audioUrl: audio ? audio.url : '',
+          audioBackupUrls: audio ? audio.backupUrls : [],
           merge: !!audio
         });
       }
@@ -213,14 +287,17 @@
       // 老接口/flv：整段文件，自带声音
       for (const part of d.durl) {
         if (!part || !part.url) continue;
+        const backups = Array.isArray(part.backup_url) ? part.backup_url.filter((u) => /^https?:\/\//i.test(u)) : [];
         variants.push({
           height: 0,
           width: 0,
           codecs: 'flv',
           bandwidth: 0,
           url: part.url,
+          backupUrls: backups,
           quality: biliQualityName(quality),
           audioUrl: '',
+          audioBackupUrls: [],
           merge: false
         });
         break;
@@ -233,11 +310,32 @@
 
   /* ---------------- 抖音：aweme_detail ---------------- */
 
-  function pickAudioUrl(meta) {
+  function dedupeHttpUrls(raw, excludeMp3) {
+    const seen = new Set();
+    const out = [];
+    for (const u of raw) {
+      if (typeof u !== 'string' || !/^https?:\/\//i.test(u)) continue;
+      if (excludeMp3 && /\.mp3(\?|#|$)/i.test(u)) continue;
+      if (seen.has(u)) continue;
+      seen.add(u);
+      out.push(u);
+    }
+    return out;
+  }
+
+  function pickAudioUrls(meta) {
     const list = (meta && meta.url_list) || null;
-    if (!list) return '';
-    if (Array.isArray(list)) return list[0] || '';
-    return list.main_url || list.backup_url || (Array.isArray(list.url_list) ? list.url_list[0] : '') || '';
+    if (!list) return { url: '', backupUrls: [] };
+    let raw = [];
+    if (Array.isArray(list)) {
+      raw = list;
+    } else {
+      if (list.main_url) raw.push(list.main_url);
+      if (list.backup_url) raw.push(list.backup_url);
+      if (Array.isArray(list.url_list)) raw = raw.concat(list.url_list);
+    }
+    const urls = dedupeHttpUrls(raw, false);
+    return { url: urls[0] || '', backupUrls: urls.slice(1) };
   }
 
   function douyinParseDetail(json) {
@@ -247,9 +345,14 @@
     const cover = ((video.cover && video.cover.url_list) || (video.origin_cover && video.origin_cover.url_list) || [])[0] || '';
 
     const audioMeta = ((video.bit_rate_audio || [])[0] || {}).audio_meta || {};
-    const audioUrl = pickAudioUrl(audioMeta);
-    const audio = audioUrl
-      ? { url: audioUrl, size: Number(audioMeta.size) || 0, bitrate: Number(audioMeta.bitrate) || 0 }
+    const audioUrls = pickAudioUrls(audioMeta);
+    const audio = audioUrls.url
+      ? {
+          url: audioUrls.url,
+          backupUrls: audioUrls.backupUrls,
+          size: Number(audioMeta.size) || 0,
+          bitrate: Number(audioMeta.bitrate) || 0
+        }
       : null;
 
     // 有独立声音轨（长视频 DASH）：优先选分片 MP4（能合并）；
@@ -267,8 +370,8 @@
 
     for (const br of Array.isArray(video.bit_rate) ? video.bit_rate : []) {
       const pa = br.play_addr || {};
-      const url = (pa.url_list || [])[0];
-      if (!url) continue;
+      const urls = dedupeHttpUrls(Array.isArray(pa.url_list) ? pa.url_list : [], true);
+      if (!urls.length) continue;
       const w = Number(pa.width) || Number(video.width) || 0;
       const h = Number(pa.height) || Number(video.height) || 0;
       const fileCs = br.file_cs || pa.file_cs || '';
@@ -281,7 +384,8 @@
         codec: Number(br.is_bytevc1) ? 'hevc' : 'h264',
         gear: br.gear_name || '',
         fragmented: !fileCs,          // 没有 file_cs 的是 DASH 分片
-        url
+        url: urls[0],
+        backupUrls: urls.slice(1)
       };
       const cur = byHeight.get(cand.height);
       if (better(cand, cur)) byHeight.set(cand.height, cand);
@@ -289,8 +393,8 @@
 
     if (!byHeight.size && video.play_addr) {
       const pa = video.play_addr;
-      const url = (pa.url_list || [])[0];
-      if (url) {
+      const urls = dedupeHttpUrls(Array.isArray(pa.url_list) ? pa.url_list : [], true);
+      if (urls.length) {
         const w = Number(pa.width) || 0;
         const h = Number(pa.height) || 0;
         byHeight.set(qualityHeight(w, h), {
@@ -302,7 +406,8 @@
           codec: 'h264',
           gear: '',
           fragmented: false,
-          url
+          url: urls[0],
+          backupUrls: urls.slice(1)
         });
       }
     }
@@ -311,9 +416,12 @@
       .sort((x, y) => y.height - x.height || y.bandwidth - x.bandwidth)
       .map((v) => Object.assign({}, v, {
         audioUrl: audio ? audio.url : '',
+        audioBackupUrls: audio ? audio.backupUrls : [],
         merge: !!(audio && v.fragmented && v.url),
         note: audio && !v.fragmented ? '整段 MP4，不含声音' : ''
       }));
+
+    const isImagePost = !variants.length && ((Array.isArray(a.images) && a.images.length > 0) || a.aweme_type === 68);
 
     return {
       id: String(a.aweme_id || ''),
@@ -322,7 +430,8 @@
       owner: (a.author && (a.author.nickname || a.author.unique_id)) || '',
       duration: msToSec(video.duration),
       variants,
-      audio
+      audio,
+      isImagePost
     };
   }
 
@@ -338,11 +447,13 @@
   return {
     BILI_QN,
     biliQualityName,
+    extractCandidate,
     detectLink,
     biliParseView,
     biliParsePlayurl,
     douyinParseDetail,
     heightsOf,
-    codecRank
+    codecRank,
+    audioCodecRank
   };
 });

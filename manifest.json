@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "大肥鱼 · 视频解析下载器",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "粘贴抖音 / B站 / 视频直链就能解析下载，清晰度可选；画面与声音分离的视频会自动合并成有声音的 mp4。",
   "minimum_chrome_version": "116",
   "permissions": [
